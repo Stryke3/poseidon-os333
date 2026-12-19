@@ -17,6 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from psycopg import DataError
 from sklearn.feature_extraction.text import TfidfVectorizer
 from learning_pipeline import execute, fingerprint, json_safe, rows, table_exists
 
@@ -284,8 +285,10 @@ async def _extract_input(record, content, extractor=None):
     elif not content:
         parsed = {'status': 'MISSING_CONTENT', 'error': 'SOURCE_BYTES_UNAVAILABLE', 'text': ''}
     else:
+        digest = None
         try:
             decoded=base64.b64decode(content,validate=True)
+            digest = hashlib.sha256(decoded).hexdigest()
             mime=record['mime_type']
             # A builder's missing/incorrect MIME must not decode a real PDF as
             # UTF-8 JSON. Validate the retained bytes before choosing a parser.
@@ -297,7 +300,7 @@ async def _extract_input(record, content, extractor=None):
             elif mime in {'application/json','application/edi-x12','text/plain','text/csv'}:
                 text = decoded.decode('utf-8-sig')
                 parsed = {'status':'EXTRACTED' if text.strip() else 'NEEDS_REVIEW','text':text,
-                    'sha256':hashlib.sha256(decoded).hexdigest(),'page_count':1,
+                    'page_count':1,
                     'extracted_pages':int(bool(text.strip())),'ocr_pages':0}
             else:
                 for engine in ('mupdf','poppler'):
@@ -318,10 +321,62 @@ async def _extract_input(record, content, extractor=None):
                         parsed={'status':'NEEDS_REVIEW','error':'LOCAL_PARSER_FAILED','text':'',
                             'details':{'parser_version':4,'parser_engine':engine,'worker_return_code':proc.returncode}}
                         if not content.startswith('JVBER'):break
+            if not isinstance(parsed, dict) or parsed.get('status') not in (
+                    'EXTRACTED', 'RETRY', 'NEEDS_REVIEW', 'UNSUPPORTED_FORMAT'):
+                raise ValueError('Invalid parser response')
         except (Exception, asyncio.TimeoutError) as error:
             parsed = {'status': 'RETRY', 'error': 'EXTRACTION_RETRY', 'text': '',
                 'details':{'parser_version':4,'failure_type':type(error).__name__}}
+        if digest is not None:
+            parsed = {**parsed, 'sha256': digest}
     return parsed
+
+
+def _document_text(value):
+    # PostgreSQL rejects NUL even in JSONB escapes. Keep a token boundary so
+    # broken text such as E06<NUL>76 cannot create a code that wasn't present.
+    return re.sub(r'[\x00\ud800-\udfff]', ' ', value)
+
+
+def _document_details(value):
+    if isinstance(value, str):
+        return _document_text(value)
+    if isinstance(value, (list, tuple)):
+        return [_document_details(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            key = _document_text(key)
+            if key in result:
+                raise ValueError('Ambiguous extraction detail key')
+            result[key] = _document_details(item)
+        return result
+    return value
+
+
+def _document_fields(parsed, record):
+    # Sanitize only the derived representation, never the source or its hash.
+    status = parsed['status']
+    error = parsed.get('error')
+    text = _document_text(parsed.get('text') or '')
+    if status == 'RETRY' and record['attempts'] >= 1:
+        status, error = 'NEEDS_REVIEW', 'REPEATED_EXTRACTION_FAILURE'
+    extracted_pages = parsed.get('extracted_pages')
+    if status == 'EXTRACTED' and not text.strip():
+        status, error = 'NEEDS_REVIEW', 'NO_READABLE_CONTENT'
+        extracted_pages = 0
+    details = _document_details(parsed.get('details') or {'parser_version': 4})
+    codes = sorted(set(re.findall(r'\b[A-V][0-9]{4}\b', text.upper())))
+    return (status, parsed.get('sha256'), text, parsed.get('page_count'),
+            extracted_pages, parsed.get('ocr_pages'), codes,
+            _document_text(error) if error else None, json.dumps(details, allow_nan=False),
+            record['source_key'])
+
+
+_DOCUMENT_UPDATE = '''UPDATE trident_learning_documents SET status=%s,content_sha256=%s,
+    text_content=%s,page_count=%s,extracted_pages=%s,ocr_pages=%s,hcpcs=%s::text[],last_error=%s,
+    attempts=attempts+1,next_attempt_at=NOW()+INTERVAL '1 hour',extracted_at=NOW(),extraction_details=%s::jsonb
+    WHERE source_key=%s'''
 
 
 async def process_documents(conn, limit=8, extractor=None):
@@ -346,18 +401,26 @@ async def process_documents(conn, limit=8, extractor=None):
         await rows(conn, 'SELECT pg_advisory_xact_lock(817260031)')
         for record in queue:
             parsed = tasks[record['source_key']].result()
-            if parsed['status']=='RETRY' and record['attempts']>=1:
-                parsed={**parsed,'status':'NEEDS_REVIEW','error':'REPEATED_EXTRACTION_FAILURE'}
-            text = parsed.get('text') or ''
-            codes = sorted(set(re.findall(r'\b[A-V][0-9]{4}\b', text.upper())))
-            await execute(conn, '''UPDATE trident_learning_documents SET status=%s,content_sha256=%s,
-                text_content=%s,page_count=%s,extracted_pages=%s,ocr_pages=%s,hcpcs=%s::text[],last_error=%s,
-                attempts=attempts+1,next_attempt_at=NOW()+INTERVAL '1 hour',extracted_at=NOW(),extraction_details=%s::jsonb
-                WHERE source_key=%s''', (parsed['status'], parsed.get('sha256'), text, parsed.get('page_count'),
-                    parsed.get('extracted_pages'), parsed.get('ocr_pages'), codes, parsed.get('error'),
-                    json.dumps(parsed.get('details') or {'parser_version':4}),record['source_key']))
+            try:
+                fields = _document_fields(parsed, record)
+            except (TypeError, ValueError, RecursionError):
+                fields = None
+            if fields is not None:
+                try:
+                    # Nested psycopg transaction = savepoint. Roll back the
+                    # rejected row before writing its review receipt.
+                    async with conn.transaction():
+                        await execute(conn, _DOCUMENT_UPDATE, fields)
+                except DataError:
+                    fields = None
+            if fields is None:
+                # No parser text or exception messages in the failure receipt.
+                # Connection, transaction and receipt failures must propagate.
+                fields = _document_fields({'status': 'NEEDS_REVIEW',
+                    'error': 'INVALID_EXTRACTION_DATA', 'sha256': parsed.get('sha256')}, record)
+                await execute(conn, _DOCUMENT_UPDATE, fields)
             result['processed'] += 1
-            result['extracted' if parsed['status'] == 'EXTRACTED' else 'held'] += 1
+            result['extracted' if fields[0] == 'EXTRACTED' else 'held'] += 1
     return result
 
 
