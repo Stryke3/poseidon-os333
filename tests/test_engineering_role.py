@@ -33,5 +33,15 @@ class EngineeringRoleTests(unittest.TestCase):
             self.assertIn("UserRole.ENGINEERING", body)
             self.assertIn("Engineering does not accept permission overrides or territory assignments", body)
 
+    def test_migration_keeps_production_role_policy(self):
+        sql = (ROOT / "services/core/migrations/017_engineering_role.sql").read_text()
+        self.assertIn("pg_get_expr(conbin, conrelid)", sql)
+        self.assertIn("convalidated", sql)
+        self.assertIn("IF NOT FOUND THEN", sql)
+        self.assertIn("RETURN;", sql)
+        self.assertIn("CHECK ((%s) OR role = %L)%s", sql)
+        self.assertIn("ELSE ' NOT VALID' END", sql)
+        self.assertNotIn("CHECK (role IN", sql)
+
 if __name__ == "__main__":
     unittest.main()
