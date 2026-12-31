@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import secrets
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1792,6 +1793,7 @@ class UserRole(str, Enum):
     REP = "rep"
     EXECUTIVE = "executive"
     SYSTEM = "system"
+    ENGINEERING = "engineering"
 
 
 ROLE_PERMISSION_MATRIX: dict[str, list[str]] = {
@@ -1854,6 +1856,8 @@ ROLE_PERMISSION_MATRIX: dict[str, list[str]] = {
         "communicate",
     ],
     "system": ["service_integrations", "automation", "webhooks"],
+    # Engineering can authenticate to SPEAR only. No clinical/service grants.
+    "engineering": [],
 }
 
 
@@ -1923,6 +1927,8 @@ def _all_permissions() -> list[str]:
 
 
 def _effective_permissions(role: str, permission_state: Any = None) -> list[str]:
+    if (role or "").lower() == UserRole.ENGINEERING.value:
+        return []  # Explicit overrides must never unlock PHI or transactions.
     normalized = _normalize_permission_state(permission_state)
     effective = set(ROLE_PERMISSION_MATRIX.get((role or "").lower(), []))
     effective.update(normalized["grant"])
@@ -1931,6 +1937,10 @@ def _effective_permissions(role: str, permission_state: Any = None) -> list[str]
 
 
 def create_token(user_id: str, role: str, org_id: str, permissions: list[str] | None = None) -> str:
+    if role == UserRole.ENGINEERING.value:
+        # A deliberately non-JWT login receipt, accepted by SPEAR NextAuth only.
+        # It cannot be used as a Core, Intake, TRIDENT or shared-service bearer.
+        return "engineering-session:" + secrets.token_urlsafe(32)
     payload = {
         "sub": user_id,
         "role": role,
@@ -1944,11 +1954,14 @@ def create_token(user_id: str, role: str, org_id: str, permissions: list[str] | 
 
 def decode_token(token: str) -> dict:
     try:
-        return jwt.decode(
+        claims = jwt.decode(
             token,
             settings.secret_key,
             algorithms=[settings.jwt_algorithm],
         )
+        if claims.get("role") == UserRole.ENGINEERING.value:
+            raise HTTPException(status_code=403, detail="Engineering has no Core API access")
+        return claims
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
     except jwt.InvalidTokenError:
@@ -2917,6 +2930,8 @@ async def create_user(
     request: Request,
     user: dict = Depends(require_permissions("manage_users")),
 ):
+    if payload.role == UserRole.ENGINEERING and (payload.permissions_grant or payload.permissions_deny or payload.rep_id):
+        raise HTTPException(status_code=422, detail="Engineering does not accept permission overrides or territory assignments")
     user_id = str(uuid.uuid4())
     db = request.app.state.db_pool
 
@@ -8388,6 +8403,8 @@ async def v1_admin_create_user(
     request: Request,
     user: dict = Depends(require_permissions("manage_users")),
 ):
+    if payload.role == UserRole.ENGINEERING and (payload.permissions_grant or payload.permissions_deny or payload.rep_id):
+        raise HTTPException(status_code=422, detail="Engineering does not accept permission overrides or territory assignments")
     db = request.app.state.db_pool
     user_id = str(uuid.uuid4())
     async with db.connection() as conn:
@@ -8469,6 +8486,11 @@ async def v1_admin_update_user(
             next_permissions["grant"] = sorted({str(item).strip() for item in payload.permissions_grant if str(item).strip()})
         if payload.permissions_deny is not None:
             next_permissions["deny"] = sorted({str(item).strip() for item in payload.permissions_deny if str(item).strip()})
+        if next_role == UserRole.ENGINEERING.value:
+            if payload.permissions_grant or payload.permissions_deny or payload.territory_id:
+                raise HTTPException(status_code=422, detail="Engineering does not accept permission overrides or territory assignments")
+            next_permissions = {"grant": [], "deny": []}
+            next_territory = None
         await exec_write(
             conn,
             """

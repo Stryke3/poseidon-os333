@@ -1,0 +1,22 @@
+name: Core Restricted Engineering Access
+on:
+  pull_request:
+    paths:
+      - 'services/core/main.py'
+      - 'services/core/migrate_engineering_role.py'
+      - 'services/core/migrations/017_engineering_role.sql'
+      - 'scripts/init.sql'
+      - 'tests/test_engineering_role.py'
+      - '.github/workflows/engineering-access.yml'
+  push:
+    branches: ['codex/restricted-engineering-access']
+jobs:
+  restricted-engineering-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile services/core/main.py services/core/migrate_engineering_role.py
+      - run: python tests/test_engineering_role.py

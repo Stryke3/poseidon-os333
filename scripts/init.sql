@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash VARCHAR(255) NOT NULL,
     first_name VARCHAR(100),
     last_name VARCHAR(100),
-    role VARCHAR(50) NOT NULL CHECK (role IN ('admin','intake','rep','executive','billing','system')),
+    role VARCHAR(50) NOT NULL CHECK (role IN ('admin','intake','rep','executive','billing','system','engineering')),
     territory_id VARCHAR(100),
     is_active BOOLEAN DEFAULT TRUE,
     active BOOLEAN DEFAULT TRUE,
