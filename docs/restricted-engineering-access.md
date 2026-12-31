@@ -1,0 +1,7 @@
+# Core restricted engineering role
+
+The engineering identity is a separate DB role with no Core/API permissions. Its login produces an opaque, high-entropy non-JWT receipt so a credential cannot call any shared service that requires Core JWTs. Core rejects even a signed engineering JWT. Existing users and permissions are unchanged. Explicit overrides and territory assignments are disallowed; changing an existing user to engineering clears them.
+
+Apply the additive constraint on live Postgres only after review and a verified backup/recovery point, and before account creation. The explicit command in the Core image is `python migrate_engineering_role.py` using its managed DATABASE_URL. It takes a five-second lock timeout, aborts if additional role constraints are discovered, runs in a transaction, and does not print credentials or user data. Do not accept unrelated staged Railway changes. Verify the matching frontend release precedes role activation. Create the named account only after both live releases are confirmed and the migration committed.
+
+Do not create synthetic healthcare records or send any production transactions for validation. Unit tests inspect the authorization logic without touching the database. Verify actual login plus read-only access denial after provisioning. Deactivate engineering identities before frontend rollback; preserve the additive constraint until there are no engineering accounts.
